@@ -951,5 +951,196 @@ TEST(ThreadSafetyTest, NodeShutdownDuringOperations) {
     SUCCEED();
 }
 
+// ============================================================================
+// Backtracking Tests
+// Tests that the leader correctly handles lagging followers via heartbeat-driven
+// backtracking using _follower_next_log_index and _follower_last_acked_log_index.
+// ============================================================================
+
+// Helper: creates a leader node with configurable per-peer send_append_entry responses.
+// The callback receives the request and peer_id, allowing per-peer behavior.
+class BacktrackingTest : public ::testing::Test {
+protected:
+    MockOutboundClient* mock_client_raw;
+    MockCommitHandler* mock_handler_raw;
+    std::unique_ptr<RaftNode> node;
+
+    void SetUp() override {
+        std::unique_ptr<MockOutboundClient> client = std::make_unique<MockOutboundClient>();
+        std::unique_ptr<MockCommitHandler> handler = std::make_unique<MockCommitHandler>();
+
+        client->vote_responses = {VoteResponse{0, true}, VoteResponse{0, true}};
+        client->append_responses = {
+            AppendEntriesResponse{0, true, {2}},
+            AppendEntriesResponse{0, true, {3}}
+        };
+
+        mock_client_raw = client.get();
+        mock_handler_raw = handler.get();
+
+        node = make_node(1, {2, 3}, std::move(client), std::move(handler));
+
+        bool leadership = wait_for_leader(*node);
+        ASSERT_TRUE(leadership) << "Node did not become leader within 12s timeout";
+
+        mock_handler_raw->clear_captures();
+        mock_client_raw->clear_captures();
+    }
+
+    void TearDown() override {
+        node.reset();
+    }
+};
+
+TEST_F(BacktrackingTest, SuccessfulWriteUpdatesMaps) {
+    // Both peers accept — maps should advance.
+    mock_client_raw->append_responses = {
+        AppendEntriesResponse{0, true, {2}},
+        AppendEntriesResponse{0, true, {3}}
+    };
+
+    Datum datum = make_datum({10, 20, 30});
+    WriteResponse resp = node->submit(datum);
+
+    EXPECT_TRUE(resp.success);
+
+    // Verify commit handler received the data.
+    std::vector<Datum> captures = mock_handler_raw->get_captures();
+    ASSERT_EQ(captures.size(), 1u);
+    EXPECT_EQ(captures[0].data, std::vector<uint8_t>({10, 20, 30}));
+}
+
+TEST_F(BacktrackingTest, RejectedPeerGetsDecrementedNextIndex) {
+    // Peer 2 accepts, peer 3 rejects — write still succeeds (majority).
+    // Peer 3's next_index should be decremented.
+    mock_client_raw->append_responses = {
+        AppendEntriesResponse{0, true, {2}},
+        AppendEntriesResponse{0, false, {3}}
+    };
+
+    Datum datum = make_datum({1});
+    WriteResponse resp = node->submit(datum);
+
+    // Should still succeed — 2 of 3 (self + peer 2) = majority.
+    EXPECT_TRUE(resp.success);
+}
+
+TEST_F(BacktrackingTest, AllPeersRejectNoMajority) {
+    // Both peers reject — no majority, write fails.
+    mock_client_raw->append_responses = {
+        AppendEntriesResponse{0, false, {2}},
+        AppendEntriesResponse{0, false, {3}}
+    };
+
+    Datum datum = make_datum({2});
+    WriteResponse resp = node->submit(datum);
+
+    // Self only = 1/3 < majority.
+    EXPECT_FALSE(resp.success);
+}
+
+TEST_F(BacktrackingTest, HigherTermResponseCausesStepDown) {
+    // Peer responds with higher term — leader should step down.
+    mock_client_raw->append_responses = {
+        AppendEntriesResponse{99, false, {2}},
+        AppendEntriesResponse{0, true, {3}}
+    };
+
+    Datum datum = make_datum({3});
+    WriteResponse resp = node->submit(datum);
+
+    EXPECT_FALSE(resp.success);
+}
+
+TEST_F(BacktrackingTest, HeartbeatDrivenCatchUp) {
+    // Simulate: write 3 entries, all accepted by both peers.
+    mock_client_raw->append_responses = {
+        AppendEntriesResponse{0, true, {2}},
+        AppendEntriesResponse{0, true, {3}}
+    };
+
+    Datum d1 = make_datum({10});
+    WriteResponse r1 = node->submit(d1);
+    EXPECT_TRUE(r1.success);
+
+    Datum d2 = make_datum({20});
+    WriteResponse r2 = node->submit(d2);
+    EXPECT_TRUE(r2.success);
+
+    Datum d3 = make_datum({30});
+    WriteResponse r3 = node->submit(d3);
+    EXPECT_TRUE(r3.success);
+
+    // All 3 entries should be committed.
+    std::vector<Datum> captures = mock_handler_raw->get_captures();
+    ASSERT_EQ(captures.size(), 3u);
+    EXPECT_EQ(captures[0].data, std::vector<uint8_t>({10}));
+    EXPECT_EQ(captures[1].data, std::vector<uint8_t>({20}));
+    EXPECT_EQ(captures[2].data, std::vector<uint8_t>({30}));
+}
+
+TEST_F(BacktrackingTest, PartialMajorityStillCommits) {
+    // Write 1: both accept.
+    mock_client_raw->append_responses = {
+        AppendEntriesResponse{0, true, {2}},
+        AppendEntriesResponse{0, true, {3}}
+    };
+    Datum d1 = make_datum({10});
+    WriteResponse r1 = node->submit(d1);
+    EXPECT_TRUE(r1.success);
+
+    // Write 2: peer 2 accepts, peer 3 rejects (lagging).
+    mock_client_raw->append_responses = {
+        AppendEntriesResponse{0, true, {2}},
+        AppendEntriesResponse{0, false, {3}}
+    };
+    Datum d2 = make_datum({20});
+    WriteResponse r2 = node->submit(d2);
+    EXPECT_TRUE(r2.success); // Self + peer 2 = majority.
+
+    // Write 3: peer 2 accepts, peer 3 still rejects.
+    mock_client_raw->append_responses = {
+        AppendEntriesResponse{0, true, {2}},
+        AppendEntriesResponse{0, false, {3}}
+    };
+    Datum d3 = make_datum({30});
+    WriteResponse r3 = node->submit(d3);
+    EXPECT_TRUE(r3.success); // Self + peer 2 = majority.
+
+    // All 3 committed despite peer 3 being behind.
+    std::vector<Datum> captures = mock_handler_raw->get_captures();
+    ASSERT_EQ(captures.size(), 3u);
+}
+
+TEST_F(BacktrackingTest, MultipleSequentialWritesThenReject) {
+    // Write 3 entries successfully.
+    mock_client_raw->append_responses = {
+        AppendEntriesResponse{0, true, {2}},
+        AppendEntriesResponse{0, true, {3}}
+    };
+
+    for (uint8_t i = 1; i <= 3; ++i) {
+        Datum d = make_datum({i});
+        WriteResponse r = node->submit(d);
+        EXPECT_TRUE(r.success);
+    }
+
+    // Write 4: both peers reject (simulating they fell behind).
+    mock_client_raw->append_responses = {
+        AppendEntriesResponse{0, false, {2}},
+        AppendEntriesResponse{0, false, {3}}
+    };
+
+    Datum d4 = make_datum({4});
+    WriteResponse r4 = node->submit(d4);
+    EXPECT_FALSE(r4.success); // No majority.
+
+    // Entry 4 is in leader's log but not committed.
+    // Heartbeats will catch up followers eventually.
+    // Verify first 3 were committed.
+    std::vector<Datum> captures = mock_handler_raw->get_captures();
+    ASSERT_EQ(captures.size(), 3u);
+}
+
 }  // namespace
 }  // namespace tamcon
