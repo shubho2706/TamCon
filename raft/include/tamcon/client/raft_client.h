@@ -30,6 +30,10 @@ public:
      */
     virtual std::vector<AppendEntriesResponse> send_append_entries(const AppendEntriesRequest& append_entries_req) = 0;
 
+    /**
+     */
+    virtual AppendEntriesResponse send_append_entry(const AppendEntriesRequest& append_entries_req, uint32_t node_id) = 0;
+
     /** Virtual destructor for proper cleanup through base pointer. */
     virtual ~IRaftOutboundClient() = default;
 

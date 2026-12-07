@@ -8,6 +8,8 @@
 #include <mutex>
 #include <atomic>
 #include <condition_variable>
+#include <optional>
+#include <unordered_map>
 
 #include "tamcon/client/raft_client.h"
 #include "tamcon/commit/raft_commit.h"
@@ -31,10 +33,10 @@ public:
      * Starts as FOLLOWER with a randomized election timeout (5000-10000ms).
      *
      * @param node_id    Unique identifier for this node.
-     * @param peer_count IDs of all other nodes in this shard group (not including self).
+     * @param peer_IDs of all other nodes in this shard group (not including self).
      * @param raft_client_ptr Transport layer for sending RPCs to peers.
      */
-    RaftNode(const uint32_t node_id, const uint32_t peer_count, 
+    RaftNode(const uint32_t node_id, const std::vector<uint32_t> peer_ids, 
             IRaftOutboundClientPtr raft_client_ptr,
             IRaftCommitStateHandlerPtr raft_commit_state_handler_ptr);
 
@@ -120,6 +122,10 @@ private:
     /** Returns {last_term, last_log_index} from the log tail, or {0, 0} if empty. */
     std::pair<uint64_t, uint64_t> last_log_info();
 
+    /**
+     */
+    void prepare_leader();
+
     
     // Node Related Fields 
     uint32_t _node_id;
@@ -141,6 +147,11 @@ private:
     std::condition_variable _election_cond_var;
     bool _election_timer_reset;
     std::atomic<bool> _shutdown;
+
+    // Backtracking
+    std::vector<uint32_t> _peer_ids;
+    std::unordered_map<uint32_t, uint64_t> _follower_next_log_index;
+    std::unordered_map<uint32_t, uint64_t> _follower_last_acked_log_index;
 
     // TODO
     std::thread commit_thread;
