@@ -336,28 +336,28 @@ WriteResponse RaftNode::submit(Datum& datum) {
 
     lock.unlock();
 
-
-
-
-
     std::vector<AppendEntriesResponse> append_entries_responses
-                        = _raft_outbound_client_ptr->send_append_entries(append_entries_req);
-
-    
-    
-    
-    
-    
-    
+                        = _raft_outbound_client_ptr->send_append_entries(append_entries_req);    
     lock.lock();
     if (_node_role != RaftNodeRole::LEADER) {
         return {false, {_leader_node}};
     }
 
-    // Count majority
+    // Count majority and update local indices
     uint32_t in_favour = 1;
     for(const AppendEntriesResponse& resp : append_entries_responses) {
-        if(resp.success) ++in_favour;
+        if(! resp.success) {
+            if(resp.term > _term) {
+                higher_term_step_down(resp.term);
+                return {false, {_leader_node}};
+            }
+
+            _follower_next_log_index[resp.follower_hint.node_id]--;
+        } else {
+            _follower_last_acked_log_index[resp.follower_hint.node_id] = _logs.back().log_index;
+            _follower_next_log_index[resp.follower_hint.node_id] = _logs.back().log_index + 1;
+            ++in_favour;
+        }
     }
     uint32_t majority = (_peer_count + 1) / 2 + 1;
 

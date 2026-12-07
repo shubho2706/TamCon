@@ -45,6 +45,15 @@ public:
         return append_responses;
     }
 
+    AppendEntriesResponse send_append_entry(const AppendEntriesRequest& req, uint32_t node_id) override {
+        std::lock_guard<std::mutex> lock(mock_mutex);
+        captured_append_requests.push_back(req);
+        if (!append_responses.empty()) {
+            return append_responses[0];
+        }
+        return AppendEntriesResponse{0, true, {node_id}};
+    }
+
     void clear_captures() {
         std::lock_guard<std::mutex> lock(mock_mutex);
         captured_vote_requests.clear();
@@ -95,12 +104,12 @@ Datum make_datum(std::vector<uint8_t> bytes) {
 
 std::unique_ptr<RaftNode> make_node(
     uint32_t node_id,
-    uint32_t peer_count,
+    std::vector<uint32_t> peer_ids,
     std::unique_ptr<MockOutboundClient> mock_client,
     std::unique_ptr<MockCommitHandler> mock_handler)
 {
     return std::make_unique<RaftNode>(
-        node_id, peer_count,
+        node_id, peer_ids,
         std::move(mock_client),
         std::move(mock_handler));
 }
@@ -177,7 +186,7 @@ protected:
         mock_client_raw = client.get();
         mock_handler_raw = handler.get();
 
-        node = make_node(1, 2, std::move(client), std::move(handler));
+        node = make_node(1, {2, 3}, std::move(client), std::move(handler));
 
         bool leadership = wait_for_leader(*node);
         ASSERT_TRUE(leadership) << "Node did not become leader within 12s timeout";
@@ -197,7 +206,7 @@ protected:
 TEST(VoteRequestTest, StaleTermRejectsVote) {
     std::unique_ptr<MockOutboundClient> client = std::make_unique<MockOutboundClient>();
     std::unique_ptr<MockCommitHandler> handler = std::make_unique<MockCommitHandler>();
-    RaftNode node(1, 2, std::move(client), std::move(handler));
+    RaftNode node(1, {2, 3}, std::move(client), std::move(handler));
 
     set_node_term(node, 5);
 
@@ -211,7 +220,7 @@ TEST(VoteRequestTest, StaleTermRejectsVote) {
 TEST(VoteRequestTest, HigherTermGrantsVote) {
     std::unique_ptr<MockOutboundClient> client = std::make_unique<MockOutboundClient>();
     std::unique_ptr<MockCommitHandler> handler = std::make_unique<MockCommitHandler>();
-    RaftNode node(1, 2, std::move(client), std::move(handler));
+    RaftNode node(1, {2, 3}, std::move(client), std::move(handler));
 
     set_node_term(node, 1);
 
@@ -225,7 +234,7 @@ TEST(VoteRequestTest, HigherTermGrantsVote) {
 TEST(VoteRequestTest, EmptyLogGrantsEligibleCandidate) {
     std::unique_ptr<MockOutboundClient> client = std::make_unique<MockOutboundClient>();
     std::unique_ptr<MockCommitHandler> handler = std::make_unique<MockCommitHandler>();
-    RaftNode node(1, 2, std::move(client), std::move(handler));
+    RaftNode node(1, {2, 3}, std::move(client), std::move(handler));
 
     VoteRequest req = {1, 2, 0, 0};
     VoteResponse resp = node.handle_vote_request(req);
@@ -237,7 +246,7 @@ TEST(VoteRequestTest, EmptyLogGrantsEligibleCandidate) {
 TEST(VoteRequestTest, AlreadyVotedForSameCandidate) {
     std::unique_ptr<MockOutboundClient> client = std::make_unique<MockOutboundClient>();
     std::unique_ptr<MockCommitHandler> handler = std::make_unique<MockCommitHandler>();
-    RaftNode node(1, 2, std::move(client), std::move(handler));
+    RaftNode node(1, {2, 3}, std::move(client), std::move(handler));
 
     VoteRequest req1 = {1, 2, 0, 0};
     VoteResponse resp1 = node.handle_vote_request(req1);
@@ -253,7 +262,7 @@ TEST(VoteRequestTest, AlreadyVotedForSameCandidate) {
 TEST(VoteRequestTest, AlreadyVotedForDifferentCandidate) {
     std::unique_ptr<MockOutboundClient> client = std::make_unique<MockOutboundClient>();
     std::unique_ptr<MockCommitHandler> handler = std::make_unique<MockCommitHandler>();
-    RaftNode node(1, 2, std::move(client), std::move(handler));
+    RaftNode node(1, {2, 3}, std::move(client), std::move(handler));
 
     VoteRequest req1 = {1, 2, 0, 0};
     VoteResponse resp1 = node.handle_vote_request(req1);
@@ -269,7 +278,7 @@ TEST(VoteRequestTest, AlreadyVotedForDifferentCandidate) {
 TEST(VoteRequestTest, CandidateLogBehindRejects) {
     std::unique_ptr<MockOutboundClient> client = std::make_unique<MockOutboundClient>();
     std::unique_ptr<MockCommitHandler> handler = std::make_unique<MockCommitHandler>();
-    RaftNode node(1, 2, std::move(client), std::move(handler));
+    RaftNode node(1, {2, 3}, std::move(client), std::move(handler));
 
     std::vector<LogEntry> entries = {LogEntry{5, 1, make_datum({1})}};
     inject_log_entries(node, 5, 0, 0, entries);
@@ -284,7 +293,7 @@ TEST(VoteRequestTest, CandidateLogBehindRejects) {
 TEST(VoteRequestTest, CandidateEqualTermHigherIndexGrants) {
     std::unique_ptr<MockOutboundClient> client = std::make_unique<MockOutboundClient>();
     std::unique_ptr<MockCommitHandler> handler = std::make_unique<MockCommitHandler>();
-    RaftNode node(1, 2, std::move(client), std::move(handler));
+    RaftNode node(1, {2, 3}, std::move(client), std::move(handler));
 
     inject_log_entries(node, 2, 0, 0, {LogEntry{2, 1, make_datum({1})}});
     inject_log_entries(node, 2, 1, 2, {LogEntry{2, 2, make_datum({2})}});
@@ -300,7 +309,7 @@ TEST(VoteRequestTest, CandidateEqualTermHigherIndexGrants) {
 TEST(VoteRequestTest, CandidateEqualTermLowerIndexRejects) {
     std::unique_ptr<MockOutboundClient> client = std::make_unique<MockOutboundClient>();
     std::unique_ptr<MockCommitHandler> handler = std::make_unique<MockCommitHandler>();
-    RaftNode node(1, 2, std::move(client), std::move(handler));
+    RaftNode node(1, {2, 3}, std::move(client), std::move(handler));
 
     inject_log_entries(node, 2, 0, 0, {LogEntry{2, 1, make_datum({1})}});
     inject_log_entries(node, 2, 1, 2, {LogEntry{2, 2, make_datum({2})}});
@@ -320,7 +329,7 @@ TEST(VoteRequestTest, CandidateEqualTermLowerIndexRejects) {
 TEST(AppendEntriesTest, StaleLeaderReject) {
     std::unique_ptr<MockOutboundClient> client = std::make_unique<MockOutboundClient>();
     std::unique_ptr<MockCommitHandler> handler = std::make_unique<MockCommitHandler>();
-    RaftNode node(1, 2, std::move(client), std::move(handler));
+    RaftNode node(1, {2, 3}, std::move(client), std::move(handler));
 
     set_node_term(node, 5);
 
@@ -340,7 +349,7 @@ TEST(AppendEntriesTest, StaleLeaderReject) {
 TEST(AppendEntriesTest, ValidHeartbeatEmptyLogs) {
     std::unique_ptr<MockOutboundClient> client = std::make_unique<MockOutboundClient>();
     std::unique_ptr<MockCommitHandler> handler = std::make_unique<MockCommitHandler>();
-    RaftNode node(1, 2, std::move(client), std::move(handler));
+    RaftNode node(1, {2, 3}, std::move(client), std::move(handler));
 
     AppendEntriesRequest req;
     req.leader_term = 1;
@@ -358,7 +367,7 @@ TEST(AppendEntriesTest, ValidHeartbeatEmptyLogs) {
 TEST(AppendEntriesTest, HigherTermLeaderCausesStepDown) {
     std::unique_ptr<MockOutboundClient> client = std::make_unique<MockOutboundClient>();
     std::unique_ptr<MockCommitHandler> handler = std::make_unique<MockCommitHandler>();
-    RaftNode node(1, 2, std::move(client), std::move(handler));
+    RaftNode node(1, {2, 3}, std::move(client), std::move(handler));
 
     set_node_term(node, 1);
 
@@ -378,7 +387,7 @@ TEST(AppendEntriesTest, HigherTermLeaderCausesStepDown) {
 TEST(AppendEntriesTest, NodeBehindLeaderReturnsFalse) {
     std::unique_ptr<MockOutboundClient> client = std::make_unique<MockOutboundClient>();
     std::unique_ptr<MockCommitHandler> handler = std::make_unique<MockCommitHandler>();
-    RaftNode node(1, 2, std::move(client), std::move(handler));
+    RaftNode node(1, {2, 3}, std::move(client), std::move(handler));
 
     AppendEntriesRequest req;
     req.leader_term = 1;
@@ -395,7 +404,7 @@ TEST(AppendEntriesTest, NodeBehindLeaderReturnsFalse) {
 TEST(AppendEntriesTest, TermMismatchReturnsFalse) {
     std::unique_ptr<MockOutboundClient> client = std::make_unique<MockOutboundClient>();
     std::unique_ptr<MockCommitHandler> handler = std::make_unique<MockCommitHandler>();
-    RaftNode node(1, 2, std::move(client), std::move(handler));
+    RaftNode node(1, {2, 3}, std::move(client), std::move(handler));
 
     inject_log_entries(node, 1, 0, 0, {LogEntry{1, 1, make_datum({1})}});
 
@@ -415,7 +424,7 @@ TEST(AppendEntriesTest, AppendNewEntries) {
     std::unique_ptr<MockOutboundClient> client = std::make_unique<MockOutboundClient>();
     std::unique_ptr<MockCommitHandler> handler = std::make_unique<MockCommitHandler>();
     MockCommitHandler* handler_raw = handler.get();
-    RaftNode node(1, 2, std::move(client), std::move(handler));
+    RaftNode node(1, {2, 3}, std::move(client), std::move(handler));
 
     std::vector<uint8_t> test_data = {5, 6, 7};
     std::vector<LogEntry> entries = {LogEntry{1, 1, make_datum(test_data)}};
@@ -443,7 +452,7 @@ TEST(AppendEntriesTest, AppendNewEntries) {
 TEST(AppendEntriesTest, AppendMultipleEntries) {
     std::unique_ptr<MockOutboundClient> client = std::make_unique<MockOutboundClient>();
     std::unique_ptr<MockCommitHandler> handler = std::make_unique<MockCommitHandler>();
-    RaftNode node(1, 2, std::move(client), std::move(handler));
+    RaftNode node(1, {2, 3}, std::move(client), std::move(handler));
 
     std::vector<LogEntry> entries = {
         LogEntry{1, 1, make_datum({1})},
@@ -470,7 +479,7 @@ TEST(AppendEntriesTest, AppendMultipleEntries) {
 TEST(AppendEntriesTest, ConflictingEntryErasesAndRewrites) {
     std::unique_ptr<MockOutboundClient> client = std::make_unique<MockOutboundClient>();
     std::unique_ptr<MockCommitHandler> handler = std::make_unique<MockCommitHandler>();
-    RaftNode node(1, 2, std::move(client), std::move(handler));
+    RaftNode node(1, {2, 3}, std::move(client), std::move(handler));
 
     inject_log_entries(node, 1, 0, 0, {LogEntry{1, 1, make_datum({1})}});
     inject_log_entries(node, 1, 1, 1, {LogEntry{1, 2, make_datum({2})}});
@@ -497,7 +506,7 @@ TEST(AppendEntriesTest, CommitIndexAdvances) {
     std::unique_ptr<MockOutboundClient> client = std::make_unique<MockOutboundClient>();
     std::unique_ptr<MockCommitHandler> handler = std::make_unique<MockCommitHandler>();
     MockCommitHandler* handler_raw = handler.get();
-    RaftNode node(1, 2, std::move(client), std::move(handler));
+    RaftNode node(1, {2, 3}, std::move(client), std::move(handler));
 
     std::vector<uint8_t> test_data = {42};
     inject_log_entries(node, 1, 0, 0, {LogEntry{1, 1, make_datum(test_data)}});
@@ -522,7 +531,7 @@ TEST(AppendEntriesTest, HeartbeatDoesNotCommitWhenAlreadyCaughtUp) {
     std::unique_ptr<MockOutboundClient> client = std::make_unique<MockOutboundClient>();
     std::unique_ptr<MockCommitHandler> handler = std::make_unique<MockCommitHandler>();
     MockCommitHandler* handler_raw = handler.get();
-    RaftNode node(1, 2, std::move(client), std::move(handler));
+    RaftNode node(1, {2, 3}, std::move(client), std::move(handler));
 
     inject_log_entries(node, 1, 0, 0, {LogEntry{1, 1, make_datum({1})}});
 
@@ -555,7 +564,7 @@ TEST(AppendEntriesTest, MultipleEntriesCommitted) {
     std::unique_ptr<MockOutboundClient> client = std::make_unique<MockOutboundClient>();
     std::unique_ptr<MockCommitHandler> handler = std::make_unique<MockCommitHandler>();
     MockCommitHandler* handler_raw = handler.get();
-    RaftNode node(1, 2, std::move(client), std::move(handler));
+    RaftNode node(1, {2, 3}, std::move(client), std::move(handler));
 
     std::vector<LogEntry> entries = {
         LogEntry{1, 1, make_datum({10})},
@@ -588,7 +597,7 @@ TEST(AppendEntriesTest, MultipleEntriesCommitted) {
 TEST_F(WriteEntriesTest, RejectIfNotLeader) {
     std::unique_ptr<MockOutboundClient> follower_client = std::make_unique<MockOutboundClient>();
     std::unique_ptr<MockCommitHandler> follower_handler = std::make_unique<MockCommitHandler>();
-    RaftNode follower(2, 2, std::move(follower_client), std::move(follower_handler));
+    RaftNode follower(2, {1, 3}, std::move(follower_client), std::move(follower_handler));
 
     Datum datum = make_datum({1, 2});
     WriteResponse resp = follower.submit(datum);
@@ -678,7 +687,7 @@ TEST(MajorityVoteTest, ThreeNodeClusterMajority) {
         AppendEntriesResponse{0, true, {3}}
     };
 
-    std::unique_ptr<RaftNode> node = make_node(1, 2, std::move(client), std::move(handler));
+    std::unique_ptr<RaftNode> node = make_node(1, {2, 3}, std::move(client), std::move(handler));
     bool is_leader = wait_for_leader(*node);
     ASSERT_TRUE(is_leader);
     handler_raw->clear_captures();
@@ -707,7 +716,7 @@ TEST(MajorityVoteTest, ThreeNodeClusterNoMajority) {
         AppendEntriesResponse{0, true, {3}}
     };
 
-    std::unique_ptr<RaftNode> node = make_node(1, 2, std::move(client), std::move(handler));
+    std::unique_ptr<RaftNode> node = make_node(1, {2, 3}, std::move(client), std::move(handler));
     bool is_leader = wait_for_leader(*node);
     ASSERT_TRUE(is_leader);
     handler_raw->clear_captures();
@@ -736,7 +745,7 @@ TEST(MajorityVoteTest, FiveNodeClusterMajority) {
         AppendEntriesResponse{0, true, {4}}, AppendEntriesResponse{0, true, {5}}
     };
 
-    std::unique_ptr<RaftNode> node = make_node(1, 4, std::move(client), std::move(handler));
+    std::unique_ptr<RaftNode> node = make_node(1, {2, 3, 4, 5}, std::move(client), std::move(handler));
     bool is_leader = wait_for_leader(*node);
     ASSERT_TRUE(is_leader);
     handler_raw->clear_captures();
@@ -768,7 +777,7 @@ TEST(MajorityVoteTest, FiveNodeClusterNoMajority) {
         AppendEntriesResponse{0, true, {4}}, AppendEntriesResponse{0, true, {5}}
     };
 
-    std::unique_ptr<RaftNode> node = make_node(1, 4, std::move(client), std::move(handler));
+    std::unique_ptr<RaftNode> node = make_node(1, {2, 3, 4, 5}, std::move(client), std::move(handler));
     bool is_leader = wait_for_leader(*node);
     ASSERT_TRUE(is_leader);
     handler_raw->clear_captures();
@@ -790,7 +799,7 @@ TEST(MajorityVoteTest, SingleNodeAlwaysMajority) {
     std::unique_ptr<MockCommitHandler> handler = std::make_unique<MockCommitHandler>();
     MockCommitHandler* handler_raw = handler.get();
 
-    std::unique_ptr<RaftNode> node = make_node(1, 0, std::move(client), std::move(handler));
+    std::unique_ptr<RaftNode> node = make_node(1, {}, std::move(client), std::move(handler));
     bool is_leader = wait_for_leader(*node);
     ASSERT_TRUE(is_leader);
     handler_raw->clear_captures();
@@ -808,7 +817,7 @@ TEST(MajorityVoteTest, SingleNodeAlwaysMajority) {
 TEST(ThreadSafetyTest, ConcurrentVoteRequests) {
     std::unique_ptr<MockOutboundClient> client = std::make_unique<MockOutboundClient>();
     std::unique_ptr<MockCommitHandler> handler = std::make_unique<MockCommitHandler>();
-    RaftNode node(1, 2, std::move(client), std::move(handler));
+    RaftNode node(1, {2, 3}, std::move(client), std::move(handler));
 
     const int num_threads = 4;
     std::vector<VoteResponse> responses(num_threads);
@@ -834,7 +843,7 @@ TEST(ThreadSafetyTest, ConcurrentVoteRequests) {
 TEST(ThreadSafetyTest, ConcurrentAppendEntries) {
     std::unique_ptr<MockOutboundClient> client = std::make_unique<MockOutboundClient>();
     std::unique_ptr<MockCommitHandler> handler = std::make_unique<MockCommitHandler>();
-    RaftNode node(1, 2, std::move(client), std::move(handler));
+    RaftNode node(1, {2, 3}, std::move(client), std::move(handler));
 
     const int num_threads = 4;
     std::vector<AppendEntriesResponse> responses(num_threads);
@@ -866,7 +875,7 @@ TEST(ThreadSafetyTest, ConcurrentAppendEntries) {
 TEST(ThreadSafetyTest, ConcurrentWriteAndAppend) {
     std::unique_ptr<MockOutboundClient> client = std::make_unique<MockOutboundClient>();
     std::unique_ptr<MockCommitHandler> handler = std::make_unique<MockCommitHandler>();
-    RaftNode node(1, 0, std::move(client), std::move(handler));
+    RaftNode node(1, {}, std::move(client), std::move(handler));
 
     bool is_leader = wait_for_leader(node);
     ASSERT_TRUE(is_leader);
@@ -911,7 +920,7 @@ TEST(ThreadSafetyTest, ConcurrentWriteAndAppend) {
 TEST(ThreadSafetyTest, NodeShutdownDuringOperations) {
     std::unique_ptr<MockOutboundClient> client = std::make_unique<MockOutboundClient>();
     std::unique_ptr<MockCommitHandler> handler = std::make_unique<MockCommitHandler>();
-    std::unique_ptr<RaftNode> node = make_node(1, 2, std::move(client), std::move(handler));
+    std::unique_ptr<RaftNode> node = make_node(1, {2, 3}, std::move(client), std::move(handler));
 
     std::atomic<bool> keep_running(true);
 
